@@ -14,4 +14,4 @@ files) the same as the original. Its README lists what works differently inside.
 
 Each plugin folder has its own license, which follows the original plugin's license.
 
-Build all: `cargo build --release` (needs the `wasm32-wasip2` Rust target).
+Build all: `dev/tools/build-own.sh` in minecraft-ops (builds on PC-Armmy); anywhere else `cargo build --release` (needs the `wasm32-wasip2` Rust target).
