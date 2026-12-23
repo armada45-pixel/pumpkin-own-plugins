@@ -1,17 +1,18 @@
-//! AfkPool: rewards players who stand in a WorldGuard region. Rust port of AfkPool 2.2.0 by kmaba (MIT);
+//! AfkPool: rewards players who stand in a WorldGuard region. Rust port of AfkPool 2.2.1 by kmaba (MIT);
 //! see README.md for the differences.
 
+mod config;
 mod regions;
 
+use config::{CommandConfig, DEFAULT_CONFIG};
 use pumpkin_plugin_api::{
-    Context, EventHandler, Player, Plugin, PluginMetadata, Result, Server,
+    Context, EventHandler, EventRef, Player, Plugin, PluginMetadata, Result, Server,
     command::{
         Arg, ArgumentType, Command, CommandError, CommandNode, CommandSender, CommandSuggestion,
         CommandSuggestions, ConsumedArgs, StringType, SuggestionRequest,
     },
     commands::{CommandHandler, CommandSuggestionHandler},
     events::{EventPriority, PlayerLeaveEvent, PlayerMoveEvent},
-    events_wit::{PlayerLeaveEventData, PlayerMoveEventData},
     permission::{Permission, PermissionDefault, PermissionLevel},
     permissions::{FS_READ_DATA, FS_WRITE_DATA},
     register_plugin,
@@ -19,38 +20,23 @@ use pumpkin_plugin_api::{
     server::CommandSender as ServerSender,
     text::TextComponent,
 };
-use serde_yaml_ng::Value;
 use std::{
     collections::{HashMap, HashSet},
     sync::{Arc, Mutex},
     time::{SystemTime, UNIX_EPOCH},
 };
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-const DEFAULT_CONFIG: &str = include_str!("../resources/config.yml");
-const DEFAULT_TIMER_FORMAT: &str = "&7Next reward in &e%time%";
 const LINE: &str = "--------------------------------";
-
-struct CommandConfig {
-    key: String,
-    region_name: Option<String>,
-    interval: i64,
-    command: Option<String>,
-    title: Option<String>,
-    enabled: bool,
-    min: i32,
-    max: i32,
-    multiplier: f64,
-}
 
 #[derive(Default)]
 struct State {
     data_dir: String,
     commands: Vec<Arc<CommandConfig>>,
-    subtitle: Option<String>,
-    entering_title: Option<String>,
-    exiting_title: Option<String>,
+    subtitle: String,
+    entering_title: String,
+    exiting_title: String,
     timer_enabled: bool,
     timer_format: String,
     /// Player names inside each command's region, by command key.
@@ -87,35 +73,6 @@ fn random() -> f64 {
     (*s >> 11) as f64 / (1u64 << 53) as f64
 }
 
-// ---- Bukkit-style config reads (a missing or wrongly typed key gives the type's zero, like YamlConfiguration) ----
-
-fn path<'a>(cfg: &'a Value, keys: &[&str]) -> Option<&'a Value> {
-    keys.iter().try_fold(cfg, |v, k| v.get(*k))
-}
-fn get_string(v: Option<&Value>) -> Option<String> {
-    match v? {
-        Value::String(s) => Some(s.clone()),
-        Value::Number(n) => Some(n.to_string()),
-        Value::Bool(b) => Some(b.to_string()),
-        _ => None,
-    }
-}
-fn get_f64(v: Option<&Value>) -> Option<f64> {
-    match v? {
-        Value::Number(n) => n.as_f64(),
-        Value::String(s) => s.trim().parse().ok(),
-        _ => None,
-    }
-}
-fn get_bool(v: Option<&Value>) -> Option<bool> {
-    match v? {
-        Value::Bool(b) => Some(*b),
-        Value::String(s) if s.eq_ignore_ascii_case("true") => Some(true),
-        Value::String(s) if s.eq_ignore_ascii_case("false") => Some(false),
-        _ => None,
-    }
-}
-
 fn save_default_config(dir: &str) {
     let file = format!("{dir}/config.yml");
     if !std::path::Path::new(&file).exists() {
@@ -126,53 +83,42 @@ fn save_default_config(dir: &str) {
     }
 }
 
-/// `reload()` of the original: re-reads config.yml and clears the runtime state.
-fn load_config() {
+/// `reload()` of the original: re-reads config.yml, clears the runtime state and reports config problems.
+fn load_config(server: &Server) {
+    let dir = with_state(|s| s.data_dir.clone());
+    let text = std::fs::read_to_string(format!("{dir}/config.yml")).unwrap_or_default();
+    let cfg = config::parse(&text);
+    for line in &cfg.warnings {
+        warn!("{line}");
+    }
+    if cfg.no_commands {
+        error!("No commands found in the config.yml file.");
+    }
+    let known = server
+        .get_all_worlds()
+        .iter()
+        .flat_map(|w| regions::region_ids(&dir, &w.get_name()))
+        .collect();
+    for line in config::missing_region_warnings(&cfg.commands, &known) {
+        warn!("{line}");
+    }
     with_state(|s| {
-        s.commands.clear();
-        s.players_in_regions.clear();
+        s.players_in_regions = cfg
+            .commands
+            .iter()
+            .map(|c| (c.key.clone(), HashSet::new()))
+            .collect();
         s.next_reward_ms.clear();
-        let text =
-            std::fs::read_to_string(format!("{}/config.yml", s.data_dir)).unwrap_or_default();
-        let cfg: Value = serde_yaml_ng::from_str(&text).unwrap_or(Value::Null);
-        s.subtitle = get_string(cfg.get("subtitle"));
-        s.entering_title = get_string(cfg.get("entering-title"));
-        s.exiting_title = get_string(cfg.get("exiting-title"));
-        s.timer_enabled = get_bool(path(&cfg, &["timer", "enabled"])).unwrap_or(true);
-        s.timer_format = get_string(path(&cfg, &["timer", "format"]))
-            .filter(|f| !f.is_empty())
-            .unwrap_or_else(|| DEFAULT_TIMER_FORMAT.to_string());
-        match cfg.get("commands").and_then(Value::as_mapping) {
-            Some(map) => {
-                for (key, c) in map {
-                    let Some(key) = get_string(Some(key)) else {
-                        continue;
-                    };
-                    s.players_in_regions.insert(key.clone(), HashSet::new());
-                    s.commands.push(Arc::new(CommandConfig {
-                        region_name: get_string(c.get("region-name")),
-                        interval: get_f64(c.get("interval")).unwrap_or(0.0) as i64,
-                        command: get_string(c.get("command")),
-                        title: get_string(c.get("title")),
-                        enabled: get_bool(c.get("enabled")).unwrap_or(false),
-                        min: get_f64(c.get("min")).unwrap_or(0.0) as i32,
-                        max: get_f64(c.get("max")).unwrap_or(0.0) as i32,
-                        multiplier: get_f64(c.get("multiplier")).unwrap_or(1.0),
-                        key,
-                    }));
-                }
-            }
-            None => error!("No commands found in the config.yml file."),
-        }
+        s.subtitle = cfg.subtitle;
+        s.entering_title = cfg.entering_title;
+        s.exiting_title = cfg.exiting_title;
+        s.timer_enabled = cfg.timer_enabled;
+        s.timer_format = cfg.timer_format;
+        s.commands = cfg.commands.into_iter().map(Arc::new).collect();
     });
 }
 
-/// `onEnable()` of the original, minus the update checker and bStats.
-fn enable() {
-    info!("AfkPool Version {VERSION} enabled.");
-    let dir = with_state(|s| s.data_dir.clone());
-    save_default_config(&dir);
-    load_config();
+fn start_tasks() {
     let (commands, timer) = with_state(|s| (s.commands.clone(), s.timer_enabled));
     let mut ids = Vec::new();
     for c in commands.into_iter().filter(|c| c.enabled) {
@@ -180,27 +126,33 @@ fn enable() {
             s.next_reward_ms
                 .insert(c.key.clone(), now_ms() + c.interval * 50)
         });
-        // Bukkit rejects a period below 1 tick; so does the host, so clamp.
         ids.push(schedule_repeating_task(
             1,
-            c.interval.max(1) as u64,
-            move |server| execute_command_for_region(&server, &c),
+            c.interval as u64,
+            move |server| {
+                let c = c.clone();
+                async move { execute_command_for_region(&server, &c).await }
+            },
         ));
     }
+    let rewards = ids.len();
     if timer {
-        ids.push(schedule_repeating_task(20, 20, |server| {
+        ids.push(schedule_repeating_task(20, 20, |server| async move {
             update_reward_timers(&server)
         }));
     }
+    info!(
+        "Scheduled {rewards} reward task(s) and {} countdown task ({} total).",
+        if timer { "the" } else { "no" },
+        ids.len()
+    );
     with_state(|s| s.tasks = ids);
 }
 
-/// `disablePlugin()` of the original: stops every timer.
-fn disable() {
+fn stop_tasks() {
     for id in with_state(|s| std::mem::take(&mut s.tasks)) {
         cancel_task(id);
     }
-    info!("AfkPool Disabled");
 }
 
 fn format(text: &str) -> TextComponent {
@@ -215,8 +167,7 @@ fn send_title(player: &Player, title: &str, subtitle: Option<&str>) {
     }
 }
 
-fn in_region(player: &Player, region: Option<&str>) -> bool {
-    let Some(region) = region else { return false };
+fn in_region(player: &Player, region: &str) -> bool {
     let dir = with_state(|s| s.data_dir.clone());
     regions::in_region(
         &dir,
@@ -226,14 +177,14 @@ fn in_region(player: &Player, region: Option<&str>) -> bool {
     )
 }
 
-fn execute_command_for_region(server: &Server, c: &CommandConfig) {
+async fn execute_command_for_region(server: &Server, c: &CommandConfig) {
     with_state(|s| {
         s.next_reward_ms
             .insert(c.key.clone(), now_ms() + c.interval * 50)
     });
     for player in server.get_all_players() {
         let name = player.get_name();
-        if in_region(&player, c.region_name.as_deref()) {
+        if in_region(&player, &c.region_name) {
             let first = with_state(|s| {
                 s.players_in_regions
                     .entry(c.key.clone())
@@ -242,9 +193,9 @@ fn execute_command_for_region(server: &Server, c: &CommandConfig) {
             });
             if first {
                 let sub = with_state(|s| s.subtitle.clone());
-                send_title(&player, c.title.as_deref().unwrap_or(""), sub.as_deref());
+                send_title(&player, c.title.as_deref().unwrap_or(""), Some(&sub));
             }
-            execute_command_for_player(server, &player, c);
+            execute_command_for_player(&player, c).await;
         } else {
             with_state(|s| {
                 s.players_in_regions
@@ -275,7 +226,7 @@ fn update_reward_timers(server: &Server) {
                     .filter(|n| *n > now)
                     .map(|n| (c, n))
             })
-            .filter(|(c, _)| in_region(&player, c.region_name.as_deref()))
+            .filter(|(c, _)| in_region(&player, &c.region_name))
             .map(|(_, n)| n)
             .min();
         if let Some(at) = soonest {
@@ -297,12 +248,12 @@ fn format_duration(ms: i64) -> String {
     }
 }
 
-fn execute_command_for_player(server: &Server, player: &Player, c: &CommandConfig) {
+async fn execute_command_for_player(player: &Player, c: &CommandConfig) {
     if !c.enabled {
         return;
     }
     let mut value = c.min + (random() * f64::from(c.max - c.min + 1)) as i32;
-    if player.has_permission("afkpool.bonus") {
+    if player.has_permission("afkpool.bonus".into()).await {
         value *= c.multiplier as i32;
     }
     let cmd = c
@@ -312,10 +263,9 @@ fn execute_command_for_player(server: &Server, player: &Player, c: &CommandConfi
         .replace("%p", &player.get_name())
         .replace("%m", &value.to_string());
     // Next tick, from the console, like the original's runNextTick(dispatchCommand).
-    schedule_delayed_task(1, move |server| {
-        server.execute_command(&cmd, ServerSender::Console)
+    schedule_delayed_task(1, move |server| async move {
+        server.execute_command(cmd, ServerSender::Console).await
     });
-    let _ = server;
     let sub = with_state(|s| s.subtitle.clone());
     send_title(
         player,
@@ -323,7 +273,7 @@ fn execute_command_for_player(server: &Server, player: &Player, c: &CommandConfi
             .clone()
             .unwrap_or_default()
             .replace("%m", &value.to_string()),
-        sub.as_deref(),
+        Some(&sub),
     );
 }
 
@@ -331,12 +281,13 @@ fn execute_command_for_player(server: &Server, player: &Player, c: &CommandConfi
 
 struct MoveHandler;
 impl EventHandler<PlayerMoveEvent> for MoveHandler {
-    fn handle(&self, _server: Server, event: PlayerMoveEventData) -> PlayerMoveEventData {
+    async fn handle(&self, _server: Server, event: EventRef<'_, PlayerMoveEvent>) {
+        let Ok(event) = event.get() else { return };
         let player = &event.player;
         let name = player.get_name();
         let commands = with_state(|s| s.commands.clone());
         for c in commands {
-            let inside = in_region(player, c.region_name.as_deref());
+            let inside = in_region(player, &c.region_name);
             let (changed, title) = with_state(|s| {
                 let set = s.players_in_regions.entry(c.key.clone()).or_default();
                 if inside {
@@ -346,23 +297,22 @@ impl EventHandler<PlayerMoveEvent> for MoveHandler {
                 }
             });
             if changed {
-                send_title(player, title.as_deref().unwrap_or(""), None);
+                send_title(player, &title, None);
             }
         }
-        event
     }
 }
 
 struct LeaveHandler;
 impl EventHandler<PlayerLeaveEvent> for LeaveHandler {
-    fn handle(&self, _server: Server, event: PlayerLeaveEventData) -> PlayerLeaveEventData {
+    async fn handle(&self, _server: Server, event: EventRef<'_, PlayerLeaveEvent>) {
+        let Ok(event) = event.get() else { return };
         let name = event.player.get_name();
         with_state(|s| {
             s.players_in_regions.values_mut().for_each(|set| {
                 set.remove(&name);
             })
         });
-        event
     }
 }
 
@@ -372,6 +322,7 @@ fn legacy(s: &str) -> TextComponent {
     TextComponent::from_legacy_string(s)
 }
 
+const USE_PERMISSION: &str = "AfkPool:afkpool.use";
 const USAGE: &str = "/AfkPool <help|reload|test|values>";
 
 struct Cmd {
@@ -379,7 +330,7 @@ struct Cmd {
 }
 
 impl CommandHandler for Cmd {
-    fn handle(
+    async fn handle(
         &self,
         sender: CommandSender,
         server: Server,
@@ -421,8 +372,11 @@ impl CommandHandler for Cmd {
                 say(LINE);
             }
             "reload" => {
-                disable();
-                enable();
+                let dir = with_state(|s| s.data_dir.clone());
+                save_default_config(&dir);
+                stop_tasks();
+                load_config(&server);
+                start_tasks();
                 say(LINE);
                 say("§2Config reloaded!");
                 say(LINE);
@@ -434,13 +388,12 @@ impl CommandHandler for Cmd {
                     // The original sleeps 500 ms (10 ticks) between commands on the main thread; schedule instead.
                     for (i, c) in commands.into_iter().filter(|c| c.enabled).enumerate() {
                         let player = player.get_name();
-                        schedule_delayed_task(1 + 10 * i as u64, move |server| {
+                        schedule_delayed_task(1 + 10 * i as u64, move |server| async move {
                             if let Some(p) = server.get_player_by_name(&player) {
-                                execute_command_for_player(&server, &p, &c);
+                                execute_command_for_player(&p, &c).await;
                             }
                         });
                     }
-                    let _ = server;
                 }
             }
             "values" => {
@@ -448,7 +401,7 @@ impl CommandHandler for Cmd {
                 for c in with_state(|s| s.commands.clone()) {
                     let opt = |o: &Option<String>| o.clone().unwrap_or_else(|| "null".into());
                     say(&format!("§9Command: §6{}", c.key));
-                    say(&format!("§9region-name: §6{}", opt(&c.region_name)));
+                    say(&format!("§9region-name: §6{}", c.region_name));
                     say(&format!("§9command: §6{}", opt(&c.command)));
                     say(&format!("§9title: §6{}", opt(&c.title)));
                     say(&format!("§9enabled: {}", c.enabled));
@@ -458,6 +411,8 @@ impl CommandHandler for Cmd {
                     say(&format!("§9multiplier: §f{}", java_double(c.multiplier)));
                     say(LINE);
                 }
+                let tasks = with_state(|s| s.tasks.len());
+                say(&format!("§9scheduled-tasks: §f{tasks}"));
             }
             // Bukkit prints the usage from plugin.yml when onCommand returns false.
             _ => say(USAGE),
@@ -478,7 +433,7 @@ fn java_double(v: f64) -> String {
 /// Bukkit has no tab completer for this command, so it completes online player names.
 struct PlayerNames;
 impl CommandSuggestionHandler for PlayerNames {
-    fn suggest(
+    async fn suggest(
         &self,
         _sender: CommandSender,
         server: Server,
@@ -524,7 +479,7 @@ impl Plugin for AfkPool {
         }
     }
 
-    fn on_load(&self, context: Context) -> Result<()> {
+    async fn on_load(&self, context: Context) -> Result<()> {
         with_state(|s| s.data_dir = context.get_data_folder());
         context.register_permission(&Permission {
             node: "afkpool.bonus".into(),
@@ -534,7 +489,8 @@ impl Plugin for AfkPool {
         })?;
         // afkpool.use is not declared in the original plugin.yml: Bukkit treats it as op-only.
         context.register_permission(&Permission {
-            node: "afkpool.use".into(),
+            // The host prefixes "AfkPool:" to a command permission without ':', so that is the node to declare.
+            node: USE_PERMISSION.into(),
             description: String::new(),
             default: PermissionDefault::Op(PermissionLevel::One),
             children: vec![],
@@ -543,12 +499,12 @@ impl Plugin for AfkPool {
             MoveHandler,
             EventPriority::Normal,
             false,
-        )?;
+        );
         context.register_event_handler::<PlayerLeaveEvent, _>(
             LeaveHandler,
             EventPriority::Normal,
             false,
-        )?;
+        );
         // Bukkit matches command names case-insensitively; the lowercase name stands in for that.
         let command = Command::new(
             &["AfkPool".into(), "afkpool".into(), "ap".into()],
@@ -561,13 +517,20 @@ impl Plugin for AfkPool {
                     .execute(Cmd { with_args: true }),
             )
             .execute(Cmd { with_args: false });
-        context.register_command(command, "afkpool.use");
-        enable();
+        context
+            .register_command(command, USE_PERMISSION.into())
+            .await;
+        info!("AfkPool Version {VERSION} enabled.");
+        let dir = with_state(|s| s.data_dir.clone());
+        save_default_config(&dir);
+        load_config(&context.get_server());
+        start_tasks();
         Ok(())
     }
 
-    fn on_unload(&self, _context: Context) -> Result<()> {
-        disable();
+    async fn on_unload(&self, _context: Context) -> Result<()> {
+        stop_tasks();
+        info!("AfkPool Disabled");
         Ok(())
     }
 }

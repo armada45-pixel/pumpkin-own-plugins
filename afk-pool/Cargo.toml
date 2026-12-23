@@ -1,6 +1,6 @@
 [package]
 name = "afk-pool"
-version = "2.2.0"
+version = "2.2.1"
 edition.workspace = true
 license = "MIT"
 description = "AFK Pool/Lake/Room/Pit rewards. Rust port of AfkPool by kmaba."

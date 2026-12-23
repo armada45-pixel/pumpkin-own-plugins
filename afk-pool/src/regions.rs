@@ -115,6 +115,22 @@ impl Shape {
     }
 }
 
+/// Region ids of `world` as written in its `regions.yml` (empty when there is no copy).
+pub fn region_ids(dir: &str, world: &str) -> Vec<String> {
+    let text = std::fs::read_to_string(regions_file(dir, world)).unwrap_or_default();
+    let doc = serde_yaml_ng::from_str::<Value>(&text).unwrap_or(Value::Null);
+    doc.get("regions")
+        .and_then(Value::as_mapping)
+        .into_iter()
+        .flat_map(|m| m.keys())
+        .filter_map(|k| k.as_str().map(str::to_string))
+        .collect()
+}
+
+fn regions_file(dir: &str, world: &str) -> String {
+    format!("{dir}/WorldGuard/worlds/{world}/regions.yml")
+}
+
 /// Is a region called `name` (case-insensitive) applicable at this block of `world`?
 /// `dir` is the plugin data folder; the file read is `<dir>/WorldGuard/worlds/<world>/regions.yml`.
 pub fn in_region(dir: &str, world: &str, pos: (f64, f64, f64), name: &str) -> bool {
@@ -122,8 +138,7 @@ pub fn in_region(dir: &str, world: &str, pos: (f64, f64, f64), name: &str) -> bo
     let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
     let cache = guard.get_or_insert_with(HashMap::new);
     if cache.get(world).is_none_or(|(at, _)| at.elapsed() > TTL) {
-        let path = format!("{dir}/WorldGuard/worlds/{world}/regions.yml");
-        let regions = std::fs::read_to_string(path)
+        let regions = std::fs::read_to_string(regions_file(dir, world))
             .map(|t| parse(&t))
             .unwrap_or_default();
         cache.insert(world.to_string(), (Instant::now(), regions));
